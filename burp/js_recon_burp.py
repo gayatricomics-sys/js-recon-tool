@@ -10,15 +10,23 @@ Features
   * Passive capture + analysis of JavaScript responses seen through Proxy
   * Right-click "Send to JS Recon" from Proxy / HTTP history / Repeater / Intruder
   * JS Files tab: narrative explanation, framework signatures, source preview
-  * Endpoints tab: URL/path candidates from string/template literals
-  * Secrets tab: redacted known-prefix, JWT, PEM, sensitive-name, entropy hits
-  * DOM XSS tab: token-based sink findings (innerHTML/outerHTML/srcdoc,
-    document.write, insertAdjacentHTML, eval, Function, setTimeout string arg,
-    jQuery html/$(), location & src/href assignment, postMessage handlers)
+  * Endpoints tab: URL/path candidates from string/template literals, each
+    resolved to a full absolute URL against the JS file's own origin
+  * Secrets tab: FULL (un-redacted) known-prefix, JWT, PEM, sensitive-name,
+    entropy hits -- the exact value is shown so it can be verified/demonstrated
+  * DOM XSS tab: token-based sink findings reached by a client-controllable
+    source (innerHTML/outerHTML/srcdoc, document.write, insertAdjacentHTML,
+    eval, Function, setTimeout string arg, jQuery html/$(), location assignment,
+    postMessage handlers). Default view shows only source-reachable (HIGH)
+    findings; untainted sink usage is behind the "Low-confidence sinks" toggle.
+  * "Enumerate scope JS": analyze all JS already in Burp's site map, discover
+    <script src>/preload references in in-scope HTML, and actively fetch any
+    in-scope JS not yet seen (through Burp). In-scope hosts only.
   * Sensitive functions surfaced per file; JS is beautified before analysis
   * PoC payload generation per DOM-XSS finding (copy to clipboard)
+  * Auto-fire: URL and postMessage/window.name PoCs fire with no prompts
   * Scope / host filtering, text search, CSV + HTML export, live log
-  * Burp Target scope is the authorization: PoCs only for in-scope hosts
+  * Burp Target scope is the authorization: active fetch + PoCs in-scope only
 
 Analysis engine (v1.3.0): JavaScript is beautified, then lexed into tokens
 (strings, template literals, comments, regex literals, numbers, names,
@@ -62,7 +70,7 @@ import re
 import time
 
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 AUTHZ_FILENAME = ".js_recon_authorization"
 
 
@@ -613,9 +621,25 @@ def classify_candidate(candidate):
                 "pathname": candidate.split("?")[0], "query": "", "full": candidate}
     parts = candidate.split("/")
     if len(parts) >= 2 and not candidate.startswith((".", "#", "\\")):
+        # Reject junk segments: need >=2 non-empty parts (e.g. api/users) OR a
+        # file extension, so `true/`, `n/`, `0/1` style noise is dropped.
+        nonempty = [p for p in parts if p]
+        base = candidate.split("?")[0].split("#")[0]
+        has_ext = bool(re.search(r"\.[A-Za-z0-9]{1,8}($|\?|#)", candidate))
+        if len(nonempty) < 2 and not has_ext:
+            return None
+        if nonempty and nonempty[0].lower() in _KW_NOISE:
+            return None
         return {"kind": "relative-segment", "protocol": None, "host": None,
-                "pathname": candidate, "query": "", "full": candidate}
+                "pathname": base, "query": "", "full": candidate}
     return None
+
+
+# JS keywords / literals that are never a meaningful first path segment.
+_KW_NOISE = set([
+    "true", "false", "null", "undefined", "var", "let", "const", "function",
+    "return", "typeof", "void", "new", "this", "in", "of", "if", "else",
+])
 
 
 def _fold_concat(sig, idx):
@@ -699,6 +723,43 @@ def extract_endpoints(source, tokens=None):
                 ctx = "concat" if end > i else ("template-literal" if t.type == "template" else "string-literal")
                 record(text, t.line, ctx)
     return findings
+
+
+_SCRIPT_SRC_RE = re.compile(
+    r'<script\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|\'([^\']+)\'|([^\s"\'>]+))', re.IGNORECASE)
+_LINK_JS_RE = re.compile(
+    r'<link\b[^>]*?\b(?:rel\s*=\s*["\']?(?:preload|modulepreload)["\']?)[^>]*?\bhref\s*=\s*(?:"([^"]+)"|\'([^\']+)\'|([^\s"\'>]+))',
+    re.IGNORECASE)
+
+
+def script_sources(html):
+    """Every <script src=...> and <link rel=preload/modulepreload href=...>
+    reference in an HTML document (raw, relative or absolute)."""
+    out = []
+    for rx in (_SCRIPT_SRC_RE, _LINK_JS_RE):
+        for m in rx.finditer(html or u""):
+            val = m.group(1) or m.group(2) or m.group(3)
+            if val:
+                out.append(val.strip())
+    return out
+
+
+def resolve_endpoint_url(base_url, raw):
+    """Resolve a relative endpoint against the JS file's own URL so the user
+    sees a full, clickable absolute URL (e.g. '/api/v1/users' at
+    https://app.example.com/js/app.js -> https://app.example.com/api/v1/users).
+    `{param}` placeholders are preserved. Absolute URLs are returned as-is."""
+    if not raw:
+        return raw
+    if "://" in raw:
+        return raw
+    try:
+        from java.net import URL as _JURL
+        placeholder = raw.replace("{param}", "__JSRECON_P__")
+        abs_url = _JURL(_JURL(base_url), placeholder)
+        return _u(abs_url.toString()).replace("__JSRECON_P__", "{param}")
+    except Exception:
+        return raw
 
 
 # ---------------------------------------------------------------------------
@@ -802,7 +863,10 @@ def scan_secrets(source, tokens=None):
         seen.add(key)
         findings.append({
             "type": label,
-            "redacted": redact_value(value),
+            # Full value is shown, NOT redacted: a pentester needs the exact
+            # key/token to verify and demonstrate the exposure.
+            "value": value,
+            "redacted": value,
             "length": len(value),
             "entropy": round(entropy(value), 2),
             "line": line,
@@ -866,6 +930,23 @@ JQUERY_HTML = set(["html", "append", "prepend", "after", "before", "replaceWith"
 # is trusted to carry taint. Direct source reads in the sink argument itself
 # are always honoured regardless of this.
 _MAX_TAINT_ASSIGNS = 2
+
+# If more than this many distinct variables end up tainted in one file, the
+# taint graph is unreliable (minified / library code where generic names
+# collide and alias each other). We then trust ONLY direct source reads that
+# appear inside a sink's own argument, and ignore variable taint entirely.
+_TAINT_EXPLOSION_CAP = 25
+
+# Operators allowed in a value-preserving (alias / string-concat) expression.
+# Anything else -- a call '(', an index '[', a comma, 'new', etc. -- means the
+# result is NOT simply the tainted value, so taint must not propagate through
+# it. This is what stops one real `location.hash` read from tainting dozens of
+# unrelated variables across a whole file.
+_PASSTHROUGH_PUNCT = set(["+", "(", ")", ".", "?.", "||", "??", "?", ":"])
+_PASSTHROUGH_STOP_NAMES = set([
+    "new", "function", "await", "typeof", "void", "delete", "in", "instanceof",
+    "yield", "class",
+])
 
 
 # Canonical source -> (human name, replication step). Order matters: most
@@ -945,26 +1026,69 @@ def _collect_tainted(sig):
         assign_count[name] = assign_count.get(name, 0) + 1
 
     tainted = {}  # name -> source key
-    for _ in range(6):
+
+    # Pass 1: direct source reads only. A variable is tainted when a real
+    # client-controllable source token (location.hash, URLSearchParams, ...)
+    # literally appears in its assigned value.
+    for name, val in assigns:
+        if name in tainted:
+            continue
+        if assign_count.get(name, 0) > _MAX_TAINT_ASSIGNS:
+            continue
+        src = _first_source(_norm(val))
+        if src:
+            tainted[name] = src
+
+    # Pass 2+: propagate ONLY through value-preserving expressions -- a plain
+    # alias (`x = tainted`) or a string concatenation (`x = tainted + '...'`).
+    # We deliberately do NOT propagate when the tainted name is merely one of
+    # several tokens in a larger expression (e.g. `x = f(tainted)`,
+    # `x = obj[tainted]`), because that is what let a single source read taint
+    # the entire variable universe of a library and flood the UI with FPs.
+    for _ in range(5):
         changed = False
         for name, val in assigns:
             if name in tainted:
                 continue
             if assign_count.get(name, 0) > _MAX_TAINT_ASSIGNS:
-                continue  # volatile / reused temporary -- not a reliable carrier
-            src = _first_source(_norm(val))
-            if src:
-                tainted[name] = src
-                changed = True
                 continue
-            for v in val:
-                if v.type == "name" and v.value in tainted:
-                    tainted[name] = tainted[v.value]
-                    changed = True
-                    break
+            key = _passthrough_source(val, tainted)
+            if key:
+                tainted[name] = key
+                changed = True
         if not changed:
             break
+
+    if len(tainted) > _TAINT_EXPLOSION_CAP:
+        # Unreliable taint graph: fall back to direct source-in-sink only.
+        return set(), {}
     return set(tainted.keys()), tainted
+
+
+def _passthrough_source(val, tainted):
+    """If `val` is a value-preserving expression (alias or string concat) whose
+    only identifiers are already-tainted variables (or property names after a
+    dot), return the source key of the first tainted operand; else None."""
+    source_key = None
+    for idx, t in enumerate(val):
+        if t.type in ("string", "template", "number"):
+            continue
+        if t.type == "punct":
+            if t.value in _PASSTHROUGH_PUNCT:
+                continue
+            return None  # '[', ',', '=', etc. -- not a simple pass-through
+        if t.type == "name":
+            prev = val[idx - 1] if idx > 0 else None
+            if prev is not None and prev.type == "punct" and prev.value in (".", "?."):
+                continue  # property name on a (possibly tainted) object
+            if t.value in _PASSTHROUGH_STOP_NAMES:
+                return None
+            if t.value in tainted:
+                if source_key is None:
+                    source_key = tainted[t.value]
+                continue
+            return None  # an untainted identifier -> result is not the taint
+    return source_key
 
 
 def _slice_source_key(tokens_slice, var_source):
@@ -1005,12 +1129,7 @@ def analyze_dom_xss(source, tokens=None, include_low=False):
 
     def add(sink, target, line, start_idx, arg_tokens, is_tainted, severity=None):
         if severity is None:
-            if is_tainted:
-                severity = "HIGH"
-            elif sink in ("eval", "Function-constructor"):
-                severity = "MEDIUM"
-            else:
-                severity = "LOW"
+            severity = "HIGH" if is_tainted else "LOW"
         key = (sink, line, start_idx)
         if key in seen:
             return
@@ -1054,15 +1173,28 @@ def analyze_dom_xss(source, tokens=None, include_low=False):
                     elif include_low:
                         add(prop, chain or prop, t.line, i + 1, rhs, False, "LOW")
                     continue
-                if prop in URL_PROP_SINKS and chain:
-                    # Writing a tainted value to .src/.href/.action is weaker than
-                    # an HTML sink (often just copying a URL), so MEDIUM, not HIGH.
+                # The object the property is written on, i.e. the chain without
+                # its final segment: for `location.href` that is `location`, for
+                # `a.href` it is `a`. Navigation sinks are writes where the
+                # OBJECT is location (location.href=, window.location.href=).
+                obj_chain = chain.rsplit(".", 1)[0] if (chain and "." in chain) else ""
+                chain_is_location = obj_chain.lower().endswith("location")
+                # Real navigation: location.href / location.<prop> = ... and
+                # window.location = ... are navigation sinks (HIGH when tainted),
+                # handled by the location branch below -- NOT the benign element
+                # property branch. So only treat as element .src/.href/.action
+                # when the object is NOT location.
+                if prop in URL_PROP_SINKS and chain and not chain_is_location:
+                    # Writing to element .src/.href/.action is very low signal:
+                    # `anchor.href = url` is benign in almost every case. It was
+                    # a major FP source, so it is LOW (hidden unless include_low).
                     rhs, _ = statement_slice(sig, i + 1)
-                    if _slice_tainted(rhs, var_source):
-                        add(prop + "-assign", chain, t.line, i + 1, rhs, True, "MEDIUM")
+                    if include_low:
+                        tt_url = _slice_tainted(rhs, var_source)
+                        add(prop + "-assign", chain, t.line, i + 1, rhs, bool(tt_url), "LOW")
                     continue
-                # location = ... / window.location = ...
-                if (prop == "location" or (chain and chain.lower().endswith("location"))):
+                # location = ... / window.location = ... / location.href = ...
+                if (prop == "location" or chain_is_location):
                     rhs, _ = statement_slice(sig, i + 1)
                     tt = _slice_tainted(rhs, var_source)
                     if tt:
@@ -1082,13 +1214,19 @@ def analyze_dom_xss(source, tokens=None, include_low=False):
             tt = _slice_tainted(args, var_source)
 
             if t.value == "eval" and not dotted:
-                # eval() is always worth reporting; HIGH if a source reaches it.
-                add("eval", "eval()", t.line, i, args, tt)
+                # eval() with a client-controllable source reaching it is HIGH.
+                # A plain eval() with no reachable source is a code-quality
+                # smell, not a demonstrable DOM XSS, so it is LOW (hidden
+                # unless include_low) to keep the default view actionable.
+                if tt:
+                    add("eval", "eval()", t.line, i, args, True)
+                elif include_low:
+                    add("eval", "eval()", t.line, i, args, False, "LOW")
                 continue
             if t.value in ("setTimeout", "setInterval") and args:
                 # Only the string-code form is a sink. A function / arrow / bare
-                # callback is NOT -- that is normal usage and was a big FP source
-                # (setTimeout(() => {...})).
+                # callback (setTimeout(fn, ...), setTimeout(() => {...})) is
+                # normal usage and must never be flagged.
                 first = []
                 depth = 0
                 for a in args:
@@ -1101,17 +1239,18 @@ def analyze_dom_xss(source, tokens=None, include_low=False):
                     first.append(a)
                 if first and first[0].type == "string":
                     st = _slice_tainted(first, var_source)
-                    add(t.value + "-string-arg", t.value, t.line, i, first, st,
-                        "HIGH" if st else "MEDIUM")
-                elif len(first) == 1 and first[0].type == "name" and first[0].value in tainted_set:
-                    # setTimeout(codeStr, ...) where codeStr is a tainted
-                    # variable -- NOT a function/arrow callback.
-                    add(t.value + "-string-arg", t.value, t.line, i, first, True, "HIGH")
+                    if st:
+                        add(t.value + "-string-arg", t.value, t.line, i, first, True)
+                    elif include_low:
+                        add(t.value + "-string-arg", t.value, t.line, i, first, False, "LOW")
                 continue
             if t.value == "Function":
                 is_new = i >= 1 and sig[i - 1].type == "name" and sig[i - 1].value == "new"
                 if is_new or not dotted:
-                    add("Function-constructor", "new Function()", t.line, i, args, tt)
+                    if tt:
+                        add("Function-constructor", "new Function()", t.line, i, args, True)
+                    elif include_low:
+                        add("Function-constructor", "new Function()", t.line, i, args, False, "LOW")
                     continue
             if dotted and t.value in ("write", "writeln"):
                 parts, _ = chain_backward(sig, i - 2) if i >= 2 else ([], i)
@@ -1936,23 +2075,32 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
             source = unicode(self._helpers.bytesToString(response)[body_offset:])
         except Exception:
             source = u""
-        if not source.strip():
-            return
+        try:
+            method = self._helpers.analyzeRequest(message).getMethod() if message.getRequest() else ""
+        except Exception:
+            method = ""
+        self._ingest(url, java_url, source, method)
+
+    def _ingest(self, url, java_url, source, method=""):
+        """Dedupe, analyze and store one JS source (shared by passive capture,
+        Send-to-Recon and active scope enumeration)."""
+        if not source or not source.strip():
+            return False
         if len(source) > MAX_SOURCE_CHARS:
             self._log("Skipped %s: %d chars exceeds %d limit." % (url, len(source), MAX_SOURCE_CHARS))
-            return
+            return False
 
         source_hash = hash(source)
         with self._lock:
             existing = self._by_url.get(url)
             if existing is not None and existing.get("sourceHash") == source_hash:
-                return
+                return False
 
         # Heavy analysis runs outside the lock (Burp calls us from many threads).
         item = {
             "url": url,
             "host": _u(java_url.getHost()),
-            "method": self._helpers.analyzeRequest(message).getMethod() if message.getRequest() else "",
+            "method": method,
             "ts": int(time.time() * 1000),
             "source": source,
             "sourceHash": source_hash,
@@ -1962,7 +2110,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
         with self._lock:
             existing = self._by_url.get(url)
             if existing is not None and existing.get("sourceHash") == source_hash:
-                return
+                return False
             item["id"] = self._next_id
             self._next_id += 1
             self._store[item["id"]] = item
@@ -1973,12 +2121,130 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
             len(item.get("functions", []))))
         # Swing models must only be touched on the Event Dispatch Thread.
         self._on_edt(lambda: (self._append_item_rows(item), self._update_stats()))
+        return True
 
     def _on_edt(self, fn):
         if SwingUtilities.isEventDispatchThread():
             fn()
         else:
             SwingUtilities.invokeLater(_RunnableFn(fn))
+
+    # -- Active scope enumeration -------------------------------------------
+    def _on_enumerate_scope(self, evt):
+        """Enumerate all in-scope JS: from the site map and by active fetch.
+        Runs off the EDT so the UI stays responsive."""
+        self._status.setText("Enumerating in-scope JS ...")
+        t = Thread(_RunnableFn(self._enumerate_scope_worker))
+        t.setDaemon(True)
+        t.start()
+
+    def _enumerate_scope_worker(self):
+        cb, helpers = self._callbacks, self._helpers
+        try:
+            sitemap = cb.getSiteMap(None) or []
+        except Exception as e:
+            self._log("Enumerate: cannot read site map: %s" % e)
+            return
+        self._log("Enumerate: scanning %d site-map entries for in-scope JavaScript ..." % len(sitemap))
+        from_map = 0
+        candidates = set()   # absolute in-scope JS URLs to ensure analyzed
+        for msg in sitemap:
+            try:
+                ju = self._url_of(msg)
+                if ju is None or not cb.isInScope(ju):
+                    continue
+                url = unicode(ju)
+                resp = msg.getResponse()
+                if resp is None:
+                    # request-only entry: queue it if it looks like JS
+                    if self._looks_like_js_url(ju):
+                        candidates.add(url)
+                    continue
+                if self._looks_like_js_url(ju) or self._resp_is_js(resp):
+                    if self._analyze_and_store_safe(msg, url, ju):
+                        from_map += 1
+                    continue
+                # HTML page: harvest <script src> / preload references
+                info = helpers.analyzeResponse(resp)
+                ct = header_value(info.getHeaders(), "Content-Type").lower()
+                if "html" in ct or url.lower().split("?")[0].endswith((".html", ".htm", "/")):
+                    body = unicode(helpers.bytesToString(resp)[info.getBodyOffset():])
+                    for rel in script_sources(body):
+                        ab = resolve_endpoint_url(url, rel)
+                        if ab.split("?")[0].lower().endswith((".js", ".mjs", ".cjs")):
+                            candidates.add(ab)
+            except Exception:
+                continue
+        # Active fetch of discovered JS not already captured (through Burp).
+        fetched, skipped = 0, 0
+        for u in sorted(candidates):
+            try:
+                ju = URL(u)
+            except Exception:
+                continue
+            if not cb.isInScope(ju):
+                skipped += 1
+                continue
+            with self._lock:
+                if unicode(ju) in self._by_url:
+                    continue
+            src = self._fetch_js(ju)
+            if src and self._ingest(unicode(ju), ju, src, "GET"):
+                fetched += 1
+        with self._lock:
+            total = len(self._store)
+        msg = ("Enumerate scope JS done: %d analyzed from site map, %d actively fetched "
+               "(%d out-of-scope skipped). %d JS file(s) total." % (from_map, fetched, skipped, total))
+        self._log(msg)
+        self._on_edt(lambda: self._status.setText(msg))
+
+    def _analyze_and_store_safe(self, msg, url, ju):
+        before = None
+        with self._lock:
+            before = url in self._by_url
+        try:
+            self._analyze_and_store(msg, url, ju)
+        except Exception as e:
+            self._log("Enumerate: analysis error for %s: %s" % (url, e))
+            return False
+        with self._lock:
+            return (not before) and (url in self._by_url)
+
+    def _resp_is_js(self, resp):
+        try:
+            info = self._helpers.analyzeResponse(resp)
+            ct = header_value(info.getHeaders(), "Content-Type").lower()
+            if any(t in ct for t in ("javascript", "ecmascript", "jscript")):
+                return True
+            mimes = (_u(info.getStatedMimeType()) + u" " + _u(info.getInferredMimeType())).lower()
+            return "script" in mimes
+        except Exception:
+            return False
+
+    def _fetch_js(self, java_url):
+        """Fetch a JS URL through Burp (so it is proxied, logged and uses Burp's
+        upstream/TLS settings). Returns the response body text or None."""
+        try:
+            host = unicode(java_url.getHost())
+            https = unicode(java_url.getProtocol()).lower() == "https"
+            port = java_url.getPort()
+            if port == -1:
+                port = 443 if https else 80
+            request = self._helpers.buildHttpRequest(java_url)
+            resp = self._callbacks.makeHttpRequest(host, int(port), https, request)
+            if resp is None:
+                return None
+            info = self._helpers.analyzeResponse(resp)
+            try:
+                code = info.getStatusCode()
+            except Exception:
+                code = 0
+            body = unicode(self._helpers.bytesToString(resp)[info.getBodyOffset():])
+            self._log("Fetched %s (HTTP %s, %d bytes)" % (unicode(java_url), code, len(body)))
+            return body
+        except Exception as e:
+            self._log("Fetch failed %s: %s" % (unicode(java_url), e))
+            return None
 
     # -- UI ------------------------------------------------------------------
     def _build_ui(self):
@@ -2028,6 +2294,9 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
         row_capture.add(self._search_field)
         row_capture.add(JButton("Find", actionPerformed=self._on_search))
         row_capture.add(JButton("Clear", actionPerformed=self._on_clear))
+        enum_btn = JButton("Enumerate scope JS", actionPerformed=self._on_enumerate_scope)
+        enum_btn.setToolTipText("Find every in-scope JavaScript file: analyze JS already in Burp's site map, discover <script src>/preload refs in in-scope HTML, and actively fetch any in-scope JS not yet seen (through Burp). In-scope hosts only.")
+        row_capture.add(enum_btn)
 
         # Export / PoC controls
         export_pocs_btn = JButton("Export PoCs", actionPerformed=self._on_export_pocs)
@@ -2044,6 +2313,8 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
         self._page_url_field.setToolTipText("The page that LOADS the vulnerable script (not the .js URL). Prefilled from the selected finding's host; edit as needed.")
         self._use_burp_browser = JCheckBox("Use Burp browser", True)
         self._use_burp_browser.setToolTipText("Fire in Burp's bundled Chromium (proxied through Burp, certs ignored) if it can be found; otherwise falls back to your default browser.")
+        self._auto_fire = JCheckBox("Auto-fire (no prompts)", True)
+        self._auto_fire.setToolTipText("Fire immediately for URL and postMessage/window.name sources without the review/confirm dialog. Still restricted to in-scope hosts (Burp Target scope is the authorization).")
         self._delay_field = JTextField("4", 2)
         self._delay_field.setToolTipText("Seconds to wait after firing before the automatic screenshot (time for the alert to appear).")
         fire_btn = JButton("Fire in browser", actionPerformed=self._on_fire_in_browser)
@@ -2058,6 +2329,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
         row_active.add(JLabel("Target page URL"))
         row_active.add(self._page_url_field)
         row_active.add(self._use_burp_browser)
+        row_active.add(self._auto_fire)
         row_active.add(fire_btn)
         row_active.add(fire_cap_btn)
         row_active.add(JLabel("delay s"))
@@ -2103,7 +2375,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
         self._tabs.addTab("JS Files", files_split)
 
         # Endpoints tab
-        self._endpoint_model = SimpleTableModel(["URL", "Kind", "Host", "Path", "Query", "Line", "Source File"])
+        self._endpoint_model = SimpleTableModel(["Full URL", "Endpoint", "Kind", "Host", "Path", "Query", "Line", "Source File"])
         self._endpoint_table = JTable(self._endpoint_model)
         self._endpoint_sorter = TableRowSorter(self._endpoint_model)
         self._endpoint_table.setRowSorter(self._endpoint_sorter)
@@ -2111,7 +2383,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
         self._tabs.addTab("Endpoints", JScrollPane(self._endpoint_table))
 
         # Secrets tab
-        self._secret_model = SimpleTableModel(["Type", "Redacted", "Length", "Entropy", "Line", "Reason", "Source File"])
+        self._secret_model = SimpleTableModel(["Type", "Secret", "Length", "Entropy", "Line", "Reason", "Source File"])
         self._secret_table = JTable(self._secret_model)
         self._secret_sorter = TableRowSorter(self._secret_model)
         self._secret_table.setRowSorter(self._secret_sorter)
@@ -2197,7 +2469,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
         lines.append("")
         lines.append("Secrets: %d" % len(item["secrets"]))
         for s in item["secrets"][:30]:
-            lines.append("  L%s  %s  (%s)" % (s["line"], s["redacted"], s["type"]))
+            lines.append("  L%s  %s  (%s)" % (s["line"], s.get("value", s["redacted"]), s["type"]))
         lines.append("")
         lines.append("DOM XSS findings: %d" % len(item["xss"]))
         for x in item["xss"][:40]:
@@ -2254,7 +2526,8 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
         for e in item["endpoints"]:
             self._endpoint_by_row.append(item)
             self._endpoint_model.addRow({
-                "URL": e["raw"],
+                "Full URL": resolve_endpoint_url(item["url"], e["raw"]),
+                "Endpoint": e["raw"],
                 "Kind": e["kind"],
                 "Host": e["host"],
                 "Path": e["path"],
@@ -2266,7 +2539,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
             self._secret_by_row.append(item)
             self._secret_model.addRow({
                 "Type": s["type"],
-                "Redacted": s["redacted"],
+                "Secret": s.get("value", s["redacted"]),
                 "Length": s["length"],
                 "Entropy": s["entropy"],
                 "Line": s["line"],
@@ -2634,10 +2907,11 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
             f.write(u"﻿kind,source_file,line,type,value,severity,detail\r\n")
             for item in self._snapshot():
                 for e in item["endpoints"]:
-                    row = ["endpoint", item["url"], e["line"], e["kind"], e["raw"], "", e["host"]]
+                    row = ["endpoint", item["url"], e["line"], e["kind"],
+                           resolve_endpoint_url(item["url"], e["raw"]), "", e["host"]]
                     f.write(u",".join(_csv_cell(c) for c in row) + u"\r\n")
                 for s in item["secrets"]:
-                    row = ["secret", item["url"], s["line"], s["type"], s["redacted"], "",
+                    row = ["secret", item["url"], s["line"], s["type"], s.get("value", s["redacted"]), "",
                            "entropy=%s %s" % (s["entropy"], s["reason"])]
                     f.write(u",".join(_csv_cell(c) for c in row) + u"\r\n")
                 for x in item["xss"]:
@@ -2658,12 +2932,13 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
             if item["endpoints"]:
                 rows.append(u"<p><b>Endpoints</b></p><ul>")
                 for e in item["endpoints"]:
-                    rows.append(u"<li>L%d <code>%s</code> <i>(%s)</i></li>" % (e["line"], _esc(e["raw"]), _esc(e["kind"])))
+                    full = resolve_endpoint_url(item["url"], e["raw"])
+                    rows.append(u"<li>L%d <code>%s</code> <i>(%s)</i></li>" % (e["line"], _esc(full), _esc(e["kind"])))
                 rows.append(u"</ul>")
             if item["secrets"]:
-                rows.append(u"<p><b>Secrets</b></p><ul>")
+                rows.append(u"<p><b>Secrets (full values -- handle with care)</b></p><ul>")
                 for s in item["secrets"]:
-                    rows.append(u"<li>L%d <code>%s</code> <i>(%s)</i></li>" % (s["line"], _esc(s["redacted"]), _esc(s["type"])))
+                    rows.append(u"<li>L%d <code>%s</code> <i>(%s)</i></li>" % (s["line"], _esc(s.get("value", s["redacted"])), _esc(s["type"])))
                 rows.append(u"</ul>")
             if item["xss"]:
                 rows.append(u"<p><b>DOM XSS</b></p><ul>")
@@ -2958,32 +3233,36 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
             return
 
         # mode == 'url' or 'harness'
+        auto = self._auto_fire.isSelected()
         if mode == "url":
-            edited = JOptionPane.showInputDialog(
-                self._root,
-                u"ACTIVE TEST: opens the live target in your %s.\n"
-                u"Host is in Burp scope (authorized). %s\n\n"
-                u"Review/edit the exact URL, then OK to open:" % (browser_name, trig.get("note", "")),
-                trig["url"])
-            if edited is None:
-                self._status.setText("Fire cancelled.")
-                return
-            edited = _u(edited).strip()
-            if not edited:
-                return
-            target_uri = edited
+            if auto:
+                target_uri = trig["url"]
+            else:
+                edited = JOptionPane.showInputDialog(
+                    self._root,
+                    u"ACTIVE TEST: opens the live target in your %s.\n"
+                    u"Host is in Burp scope (authorized). %s\n\n"
+                    u"Review/edit the exact URL, then OK to open:" % (browser_name, trig.get("note", "")),
+                    trig["url"])
+                if edited is None:
+                    self._status.setText("Fire cancelled.")
+                    return
+                target_uri = _u(edited).strip()
+                if not target_uri:
+                    return
             what = u"PoC URL"
         else:  # harness
             uri, fpath = self._write_harness(marker, trig["harness"])
-            ok = JOptionPane.showConfirmDialog(
-                self._root,
-                u"ACTIVE TEST (%s): a local trigger page will open in your %s and "
-                u"deliver the payload to the target.\n%s\nHarness: %s\n\nProceed?" % (
-                    rec["source"], browser_name, trig.get("note", ""), fpath),
-                "JS Recon - Fire (trigger harness)", JOptionPane.OK_CANCEL_OPTION)
-            if ok != JOptionPane.OK_OPTION:
-                self._status.setText("Fire cancelled.")
-                return
+            if not auto:
+                ok = JOptionPane.showConfirmDialog(
+                    self._root,
+                    u"ACTIVE TEST (%s): a local trigger page will open in your %s and "
+                    u"deliver the payload to the target.\n%s\nHarness: %s\n\nProceed?" % (
+                        rec["source"], browser_name, trig.get("note", ""), fpath),
+                    "JS Recon - Fire (trigger harness)", JOptionPane.OK_CANCEL_OPTION)
+                if ok != JOptionPane.OK_OPTION:
+                    self._status.setText("Fire cancelled.")
+                    return
             target_uri = uri
             what = u"trigger harness"
 

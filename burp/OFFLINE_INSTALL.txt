@@ -1,4 +1,4 @@
-JS Recon - Burp Suite extension (offline package)  v1.9.0
+JS Recon - Burp Suite extension (offline package)  v1.10.0
 =========================================================
 
 Everything needed is in this folder. No internet access is required.
@@ -21,7 +21,7 @@ INSTALL (offline)
    jython-standalone-2.7.4.jar from this folder.
 3. Extensions -> Installed -> Add -> Extension type: Python ->
    select js_recon_burp.py -> Next.
-4. The Output tab should show "[JS Recon] JS Recon 1.9.0 loaded." and the
+4. The Output tab should show "[JS Recon] JS Recon 1.10.0 loaded." and the
    Errors tab should be empty. A new "JS Recon" tab appears.
 
 USE
@@ -80,22 +80,38 @@ SELF-TEST (optional, offline)
   sh run_selftest.sh
 Every line should start with [OK]; there should be no [FAIL].
 
-ANALYSIS (v1.9.0)
+ANALYSIS (v1.10.0)
 -----------------
 - JavaScript is beautified first (minified bundles become readable), then
   lexed into tokens. Endpoint / secret / DOM XSS / sensitive-function
   detection runs over tokens, not regex over raw text, so findings are not
   produced from inside string literals or comments.
 - Endpoints include URLs built by concatenation and template literals
-  (base + "/api/" + id  ->  {param} placeholders).
+  (base + "/api/" + id  ->  {param} placeholders) and are resolved to a full
+  absolute URL against the JS file's own origin (Endpoints "Full URL" column).
+- Secrets are shown in FULL (not redacted) so the exact key/token can be
+  verified and demonstrated. Treat exports as sensitive.
+- DOM XSS taint is scoped so a single source read cannot taint unrelated
+  variables across a file (the old false-positive flood). By default only
+  source-reachable (HIGH) findings are shown; tick "Low-confidence sinks" to
+  also list untainted sink usage (plain eval/Function, element .src/.href
+  writes, static innerHTML, bare postMessage handlers).
+- "Enumerate scope JS": analyzes JS already in Burp's site map, harvests
+  <script src>/preload references from in-scope HTML, and actively fetches any
+  in-scope JS not yet seen (through Burp). In-scope hosts only.
+- "Auto-fire (no prompts)": URL and postMessage/window.name PoCs fire without
+  a confirmation dialog (still in-scope only).
 - The JS Files detail pane lists sensitive-looking functions and shows the
   beautified source; line numbers in findings refer to the beautified text.
 
 LIMITS (static heuristics - always verify manually)
 ---------------------------------------------------
-- Regex-based, not a JS parser: taint tracking is best-effort, so expect some
-  false positives and negatives. Findings are leads, not confirmed bugs.
-- Inline <script> blocks inside HTML pages are not analyzed (only JS responses).
-- Secrets are shown redacted; the full value is in the captured source
-  (JS Files tab detail pane) at the listed line.
+- Not a full JS parser: taint tracking is best-effort and scoped for precision,
+  so expect some false negatives. Findings are leads, not confirmed bugs.
+- Taint propagates only through aliases and string concatenation; a source that
+  reaches a sink through a function call or array index is not followed.
+- Inline <script> blocks inside HTML pages are not analyzed (only JS responses);
+  Enumerate uses them to discover JS URLs, which are then fetched and analyzed.
+- Cookie/storage DOM-XSS cannot be fired from a URL (browser same-origin
+  limitation); the extension gives a ready console snippet instead.
 - Files larger than 8 MB are skipped (logged in the Log tab).
