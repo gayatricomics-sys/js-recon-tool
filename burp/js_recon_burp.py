@@ -62,7 +62,7 @@ import re
 import time
 
 
-VERSION = "1.8.1"
+VERSION = "1.9.0"
 AUTHZ_FILENAME = ".js_recon_authorization"
 
 
@@ -568,6 +568,27 @@ def _operand_text(t):
     return "{param}", False
 
 
+def _looks_like_endpoint(candidate):
+    """Reject strings that merely contain a '/' but are not URLs/paths: HTML
+    fragments, regex/comment artifacts, and junk. Cuts most endpoint FPs."""
+    # HTML / markup fragments (jQuery templates, Vue render strings, SVG...).
+    if "<" in candidate or ">" in candidate:
+        return False
+    # Regex, comment and glob artifacts.
+    if "*" in candidate or "`" in candidate or candidate.startswith("/*") or candidate.endswith("*/"):
+        return False
+    if "//" in candidate.replace("://", ""):  # '{param}//{param}', 'a//b' noise
+        # keep protocol-relative '//host/...' (handled before this is called)
+        if not candidate.startswith("//"):
+            return False
+    # Must contain at least one real path segment: >=2 alphanumeric chars in a
+    # row somewhere, not only '{param}' placeholders and punctuation.
+    literal = candidate.replace("{param}", "")
+    if not re.search(r"[A-Za-z0-9]{2,}", literal):
+        return False
+    return True
+
+
 def classify_candidate(candidate):
     candidate = candidate.strip()
     if not candidate or len(candidate) > 2000:
@@ -575,6 +596,8 @@ def classify_candidate(candidate):
     if "\n" in candidate or "\t" in candidate or " " in candidate:
         return None
     if _NOISE.match(candidate):
+        return None
+    if not _looks_like_endpoint(candidate):
         return None
     if "://" in candidate:
         m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.\-]*):/{2}([^/?#]+)([^?#]*)(\?[^#]*)?(#.*)?$", candidate)
@@ -831,8 +854,18 @@ SOURCE_TOKENS = [
     "document.cookie", "location",
 ]
 HTML_PROP_SINKS = set(["innerHTML", "outerHTML", "srcdoc"])
-URL_PROP_SINKS = set(["src", "href", "action", "formaction", "data"])
+# Note: "data" removed -- a generic `.data =` assignment (very common in
+# libraries, e.g. Vue's `el.data = ...`) is not a DOM XSS sink and was the
+# source of many false positives.
+URL_PROP_SINKS = set(["src", "href", "action"])
 JQUERY_HTML = set(["html", "append", "prepend", "after", "before", "replaceWith", "wrap", "wrapAll"])
+
+# A variable reassigned many times (minified temporaries e, t, i, $, ...) is
+# an unreliable taint carrier: one source-looking assignment must not taint
+# every later use. A variable assigned at most this many times across the file
+# is trusted to carry taint. Direct source reads in the sink argument itself
+# are always honoured regardless of this.
+_MAX_TAINT_ASSIGNS = 2
 
 
 # Canonical source -> (human name, replication step). Order matters: most
@@ -862,8 +895,6 @@ SOURCE_META = [
      "Seed the localStorage key this code reads with the payload."),
     ("sessionstorage", "sessionStorage",
      "Seed the sessionStorage key this code reads with the payload."),
-    (".data", "postMessage data (event.data)",
-     "From an attacker-controlled page or iframe, postMessage the payload to the target window."),
     ("location", "URL (location)",
      "Craft a target URL containing the payload, then load it."),
 ]
@@ -907,12 +938,20 @@ def _collect_tainted(sig):
             val, _ = statement_slice(sig, i + 3)
             assigns.append((sig[i + 1].value, val))
 
+    # Count assignments per name; names assigned many times are volatile
+    # (minified reuse) and must not carry taint.
+    assign_count = {}
+    for name, _val in assigns:
+        assign_count[name] = assign_count.get(name, 0) + 1
+
     tainted = {}  # name -> source key
     for _ in range(6):
         changed = False
         for name, val in assigns:
             if name in tainted:
                 continue
+            if assign_count.get(name, 0) > _MAX_TAINT_ASSIGNS:
+                continue  # volatile / reused temporary -- not a reliable carrier
             src = _first_source(_norm(val))
             if src:
                 tainted[name] = src
@@ -929,16 +968,16 @@ def _collect_tainted(sig):
 
 
 def _slice_source_key(tokens_slice, var_source):
-    """Canonical source feeding this slice: a direct source, a tainted var's
-    source, or '.data'. None if not tainted."""
+    """Canonical source feeding this slice: a direct source read in the slice,
+    or a trusted tainted variable. None if not tainted. (A bare `.data`
+    reference is NOT treated as a source here -- that is handled only inside
+    postMessage handlers -- because `x.data` is ubiquitous and benign.)"""
     direct = _first_source(_norm(tokens_slice))
     if direct:
         return direct
     for t in tokens_slice:
         if t.type == "name" and t.value in var_source:
             return var_source[t.value]
-    if ".data" in _norm(tokens_slice):
-        return ".data"
     return None
 
 
@@ -946,7 +985,13 @@ def _slice_tainted(tokens_slice, var_source):
     return _slice_source_key(tokens_slice, var_source) is not None
 
 
-def analyze_dom_xss(source, tokens=None):
+def analyze_dom_xss(source, tokens=None, include_low=False):
+    """Find DOM XSS sinks. By default only reports *actionable* findings:
+    sinks reached by a client-controllable source (HIGH), plus inherently
+    dangerous dynamic-code constructs -- eval / Function / string setTimeout
+    (MEDIUM). Untainted plain sink *usage* (e.g. el.innerHTML = '<b>x</b>')
+    floods real apps with non-vulnerabilities and is omitted unless
+    include_low=True."""
     sig = significant(tokens if tokens is not None else tokenize(source))
     findings = []
     seen = set()
@@ -1003,21 +1048,27 @@ def analyze_dom_xss(source, tokens=None):
                     chain = ".".join(parts)
                 if prop in HTML_PROP_SINKS:
                     rhs, _ = statement_slice(sig, i + 1)
-                    add(prop, chain or prop, t.line, i + 1, rhs, _slice_tainted(rhs, var_source))
+                    tt = _slice_tainted(rhs, var_source)
+                    if tt:
+                        add(prop, chain or prop, t.line, i + 1, rhs, True)
+                    elif include_low:
+                        add(prop, chain or prop, t.line, i + 1, rhs, False, "LOW")
                     continue
                 if prop in URL_PROP_SINKS and chain:
+                    # Writing a tainted value to .src/.href/.action is weaker than
+                    # an HTML sink (often just copying a URL), so MEDIUM, not HIGH.
                     rhs, _ = statement_slice(sig, i + 1)
-                    tt = _slice_tainted(rhs, var_source)
-                    # javascript: URLs or tainted navigations
-                    if tt:
-                        add(prop + "-assign", chain, t.line, i + 1, rhs, True, "HIGH")
+                    if _slice_tainted(rhs, var_source):
+                        add(prop + "-assign", chain, t.line, i + 1, rhs, True, "MEDIUM")
                     continue
                 # location = ... / window.location = ...
                 if (prop == "location" or (chain and chain.lower().endswith("location"))):
                     rhs, _ = statement_slice(sig, i + 1)
                     tt = _slice_tainted(rhs, var_source)
-                    add("location-assign", chain or "location", t.line, i + 1, rhs, tt,
-                        "HIGH" if tt else "INFO")
+                    if tt:
+                        add("location-assign", chain or "location", t.line, i + 1, rhs, True, "HIGH")
+                    elif include_low:
+                        add("location-assign", chain or "location", t.line, i + 1, rhs, False, "INFO")
                     continue
 
         if t.type != "name":
@@ -1031,10 +1082,14 @@ def analyze_dom_xss(source, tokens=None):
             tt = _slice_tainted(args, var_source)
 
             if t.value == "eval" and not dotted:
+                # eval() is always worth reporting; HIGH if a source reaches it.
                 add("eval", "eval()", t.line, i, args, tt)
                 continue
             if t.value in ("setTimeout", "setInterval") and args:
-                first_depth0 = []
+                # Only the string-code form is a sink. A function / arrow / bare
+                # callback is NOT -- that is normal usage and was a big FP source
+                # (setTimeout(() => {...})).
+                first = []
                 depth = 0
                 for a in args:
                     if a.type == "punct" and a.value in ("(", "[", "{"):
@@ -1043,15 +1098,15 @@ def analyze_dom_xss(source, tokens=None):
                         depth -= 1
                     elif a.type == "punct" and a.value == "," and depth == 0:
                         break
-                    first_depth0.append(a)
-                if first_depth0 and first_depth0[0].type == "string":
-                    add(t.value + "-string-arg", t.value, t.line, i, first_depth0,
-                        _slice_tainted(first_depth0, var_source), "MEDIUM")
-                elif first_depth0 and first_depth0[0].type not in ("name",) and _slice_tainted(first_depth0, var_source):
-                    add(t.value + "-string-arg", t.value, t.line, i, first_depth0, True, "HIGH")
-                elif first_depth0 and first_depth0[0].type == "name" and first_depth0[0].value in tainted_set \
-                        and not (len(first_depth0) > 1 and first_depth0[1].value in ("=>",)):
-                    add(t.value + "-string-arg", t.value, t.line, i, first_depth0, True, "HIGH")
+                    first.append(a)
+                if first and first[0].type == "string":
+                    st = _slice_tainted(first, var_source)
+                    add(t.value + "-string-arg", t.value, t.line, i, first, st,
+                        "HIGH" if st else "MEDIUM")
+                elif len(first) == 1 and first[0].type == "name" and first[0].value in tainted_set:
+                    # setTimeout(codeStr, ...) where codeStr is a tainted
+                    # variable -- NOT a function/arrow callback.
+                    add(t.value + "-string-arg", t.value, t.line, i, first, True, "HIGH")
                 continue
             if t.value == "Function":
                 is_new = i >= 1 and sig[i - 1].type == "name" and sig[i - 1].value == "new"
@@ -1063,39 +1118,78 @@ def analyze_dom_xss(source, tokens=None):
                 chain = ".".join(parts).lower()
                 # Only document.write / doc.write -- not stream.write, res.write.
                 if "document" in chain or chain in ("doc", "d"):
-                    add(t.value, ".".join(parts) or t.value, t.line, i, args, tt)
+                    if tt:
+                        add(t.value, ".".join(parts) or t.value, t.line, i, args, True)
+                    elif include_low:
+                        add(t.value, ".".join(parts) or t.value, t.line, i, args, False, "LOW")
                 continue
             if dotted and t.value in ("insertAdjacentHTML", "setHTML"):
-                add(t.value, t.value, t.line, i, args, tt)
+                if tt:
+                    add(t.value, t.value, t.line, i, args, True)
+                elif include_low:
+                    add(t.value, t.value, t.line, i, args, False, "LOW")
                 continue
             if dotted and t.value in JQUERY_HTML and tt:
+                # Requires real taint (direct source or a trusted tainted var)
+                # -- minified `$(a,b).html(c)` with reused vars no longer taints.
                 add("jquery-html", t.value, t.line, i, args, True, "HIGH")
                 continue
             if t.value in ("$", "jQuery") and not dotted and tt:
+                # jQuery(selector) parses an HTML-looking string as DOM. Only
+                # flagged when the argument is actually tainted, so the many
+                # local functions named `$` in minified bundles don't match.
                 add("jquery-selector", t.value, t.line, i, args, True, "HIGH")
                 continue
             if dotted and t.value in ("assign", "replace"):
                 parts, _ = chain_backward(sig, i - 2) if i >= 2 else ([], i)
                 if ".".join(parts).lower().endswith("location"):
-                    add("location." + t.value, "location", t.line, i, args, tt,
-                        "HIGH" if tt else "LOW")
+                    if tt:
+                        add("location." + t.value, "location", t.line, i, args, True, "HIGH")
+                    elif include_low:
+                        add("location." + t.value, "location", t.line, i, args, False, "LOW")
                     continue
             if t.value == "addEventListener" and args and args[0].type == "string" and args[0].value == "message":
-                body, _ = statement_slice(sig, i + 2)
-                _add_message_listener(add, sig, i, body)
+                # Full call args (through the matching ")") -- statement_slice
+                # would stop at the first comma and miss the handler function.
+                body = _paren_contents(sig, i + 1)
+                _add_message_listener(add, sig, i, body, include_low)
                 continue
         else:
             # onmessage = handler
             if t.value == "onmessage" and nxt is not None and nxt.type == "punct" and nxt.value == "=":
                 body, _ = statement_slice(sig, i + 2)
-                _add_message_listener(add, sig, i, body)
+                _add_message_listener(add, sig, i, body, include_low)
                 continue
 
     findings.sort(key=lambda f: (f["line"], f["sinkType"]))
     return findings
 
 
-def _add_message_listener(add, sig, i, body_tokens):
+def _paren_contents(sig, open_idx):
+    """Tokens inside the parentheses that start at sig[open_idx] == '(',
+    through the matching ')'. Used to capture a full call's arguments."""
+    if open_idx >= len(sig) or sig[open_idx].value != "(":
+        return []
+    out = []
+    depth = 0
+    j = open_idx
+    while j < len(sig):
+        v = sig[j].value if sig[j].type == "punct" else None
+        if v == "(":
+            depth += 1
+            if depth == 1:
+                j += 1
+                continue
+        elif v == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        out.append(sig[j])
+        j += 1
+    return out
+
+
+def _add_message_listener(add, sig, i, body_tokens, include_low=False):
     low = slice_text(body_tokens).lower()
     has_origin = ".origin" in low.replace(" ", "")
     # find event param name: function(ev) or (ev)=> or ev=>
@@ -1126,11 +1220,15 @@ def _add_message_listener(add, sig, i, body_tokens):
                 "innerHTML", "outerHTML", "srcdoc", "insertAdjacentHTML",
                 "document.write", "eval(", "Function(", ".html(", "location")):
             data_to_sink = True
+    # Only report a postMessage handler when its event.data actually reaches a
+    # sink (real DOM XSS lead). A plain message listener with no origin check is
+    # noise by itself, shown only with include_low.
     if data_to_sink:
         sev = "MEDIUM" if has_origin else "HIGH"
-    else:
-        sev = "LOW" if has_origin else "MEDIUM"
-    add("message-listener", "postMessage handler", sig[i].line, i, body_tokens, data_to_sink, sev)
+        add("message-listener", "postMessage handler", sig[i].line, i, body_tokens, True, sev)
+    elif include_low:
+        add("message-listener", "postMessage handler", sig[i].line, i, body_tokens, False,
+            "LOW" if has_origin else "INFO")
 
 
 # ---------------------------------------------------------------------------
@@ -1233,12 +1331,12 @@ def build_summary(source, meta, endpoints, secrets, xss, functions):
     return " ".join(out)
 
 
-def analyze_js_source(source, meta):
+def analyze_js_source(source, meta, include_low=False):
     beautified = beautify(source)
     tokens = tokenize(beautified)
     endpoints = extract_endpoints(beautified, tokens)
     secrets = scan_secrets(beautified, tokens)
-    xss = analyze_dom_xss(beautified, tokens)
+    xss = analyze_dom_xss(beautified, tokens, include_low=include_low)
     functions = extract_functions(beautified, tokens)
     frameworks = detect_frameworks(beautified)
     summary = build_summary(beautified, meta, endpoints, secrets, xss, functions)
@@ -1859,7 +1957,7 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
             "source": source,
             "sourceHash": source_hash,
         }
-        item.update(analyze_js_source(source, item))
+        item.update(analyze_js_source(source, item, include_low=self._show_low.isSelected()))
 
         with self._lock:
             existing = self._by_url.get(url)
@@ -1917,9 +2015,13 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
         self._search_field = JTextField(18)
         self._search_field.setToolTipText("Text to find in URLs, source, endpoints, secrets and DOM XSS rows. Press Enter or Find; empty + Find shows all.")
         self._search_field.addActionListener(self._on_search)
+        self._show_low = JCheckBox("Low-confidence sinks", False)
+        self._show_low.setToolTipText("Also show untainted sink usage (e.g. innerHTML = '<b>'), which is noisy. Off by default: only sinks reached by a client-controllable source, plus eval/Function, are shown. Toggling re-analyzes captured files.")
+        self._show_low.addActionListener(lambda evt: self._reanalyze_all())
         row_capture = row("Capture")
         row_capture.add(self._auto_capture)
         row_capture.add(self._scope_only)
+        row_capture.add(self._show_low)
         row_capture.add(JLabel("Host"))
         row_capture.add(self._host_filter)
         row_capture.add(JLabel("Search"))
@@ -2111,6 +2213,21 @@ class BurpExtender(IBurpExtender, ITab, IHttpListener, IContextMenuFactory, IExt
         preview = item["source"].split("\n")[:500]
         lines.extend(preview)
         return "\n".join(lines)
+
+    def _reanalyze_all(self):
+        """Re-run DOM XSS analysis on captured files with the current
+        low-confidence setting, then rebuild the tables."""
+        low = self._show_low.isSelected()
+        with self._lock:
+            items = list(self._store.values())
+        for item in items:
+            try:
+                item["xss"] = analyze_dom_xss(item.get("source", u""), None, include_low=low)
+            except Exception as e:
+                self._log("Re-analysis error for %s: %s" % (item.get("url"), e))
+        self._refresh_tables()
+        self._log("Re-analyzed %d file(s) with low-confidence sinks %s." % (
+            len(items), "shown" if low else "hidden"))
 
     def _refresh_tables(self):
         """Full rebuild (used after Clear). New captures use _append_item_rows
