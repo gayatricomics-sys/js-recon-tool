@@ -24,20 +24,31 @@ See [OFFLINE_INSTALL.txt](OFFLINE_INSTALL.txt) for details.
    captured and analyzed automatically when `Passive capture` is enabled.
 2. Use the JS Recon tab:
    - **JS Files**: captured JavaScript resources, with a narrative summary.
-   - **Endpoints**: URL/path candidates found in string/template literals.
-   - **Secrets**: redacted credential candidates.
-   - **DOM XSS**: static sink findings with severity and taint hints.
+   - **Endpoints**: URL/path candidates found in string/template literals, each
+     resolved to a full absolute URL against the JS file's own origin.
+   - **Secrets**: credential candidates shown in **full** (not redacted) so you
+     can verify and demonstrate the exposure.
+   - **DOM XSS**: sink findings reached by a client-controllable source, with
+     severity and taint hints. By default only source-reachable (HIGH) findings
+     are shown; tick **Low-confidence sinks** to also see untainted sink usage
+     (plain eval/Function, element .src/.href writes, static innerHTML, etc.).
    - **Log**: extension activity.
    - **Find**: type text and press Enter/Find to filter every table to matching
      rows; empty the box and Find again to show everything.
 3. Right-click any request/response in Proxy, HTTP history, Repeater, or
    Intruder and choose **Send to JS Recon** to analyze it immediately.
-4. Use toolbar controls to filter by host, search captured text, clear data, or
+4. Click **Enumerate scope JS** to discover every in-scope JavaScript file:
+   it analyzes JS already in Burp's site map, harvests `<script src>` and
+   preload references from in-scope HTML, and actively fetches (through Burp)
+   any in-scope JS not yet seen. In-scope hosts only.
+5. Use toolbar controls to filter by host, search captured text, clear data, or
    export findings to CSV/HTML.
-5. For DOM-XSS findings, select a finding in the DOM XSS table and click
-   **Copy PoC** to copy a payload to the clipboard. Authorization comes from
+6. For DOM-XSS findings, select a finding and use **Fire in browser** or
+   **Fire + capture PoC**. With **Auto-fire (no prompts)** ticked, URL and
+   postMessage/window.name PoCs fire immediately (cookie/storage still need a
+   same-origin console snippet, a browser limitation). Authorization comes from
    Burp's **Target scope**: hosts you add to scope are authorized
-   automatically; out-of-scope hosts stay passive.
+   automatically; out-of-scope hosts are never fetched or fired at.
 
 By default only in-scope traffic is captured (**In-scope only** is ticked);
 untick it to analyze all JavaScript seen by the proxy.
@@ -53,9 +64,11 @@ Java). Every line should start with `[OK]`.
 
 ## Notes
 
-- The extension is passive. It does not modify traffic or attack the target.
-- Active PoC generation is only a payload generator; it does not fire anything
-  automatically. You must manually test the copied payload in an authorized
-  environment.
+- Passive capture and analysis do not modify traffic. Two actions reach the
+  target and are gated on Burp Target scope: **Enumerate scope JS** (fetches
+  in-scope JS through Burp) and **Fire** (opens a PoC URL/harness in a browser).
+- DOM XSS defaults to high-confidence (source-reachable) findings to avoid
+  false positives on library code; untainted sink usage is behind the
+  **Low-confidence sinks** toggle.
 - Burp's Target scope is used as the authorization signal. Only add hosts
   you have permission to test; scope is not proof of authorization.
